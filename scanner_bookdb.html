@@ -770,12 +770,16 @@ async function startNativeScan(detector) {
   try { cams = _backCams(await navigator.mediaDevices.enumerateDevices()); } catch (e) {}
   const cur = (s.track.getSettings && s.track.getSettings().deviceId) || '';
   let idx = Math.max(0, cams.findIndex(d => d.deviceId === cur));
-  const main = cams.findIndex(d => /camera2 0\b/.test(d.label));   // 삼성·대부분 안드로이드의 기본 렌즈
-  if (main >= 0 && main !== idx) {
+  // 지난번에 「렌즈 바꾸기」로 고른 렌즈 → 없으면 기본 렌즈('camera2 0', 삼성·대부분 안드로이드)
+  const saved = _savedLens();
+  let want = saved ? cams.findIndex(d => d.deviceId === saved.id) : -1;
+  if (want < 0 && saved && saved.label) want = cams.findIndex(d => d.label === saved.label);
+  if (want < 0) want = cams.findIndex(d => /camera2 0\b/.test(d.label));
+  if (want >= 0 && want !== idx) {
     try {
       s.stream.getTracks().forEach(t => t.stop());
-      s = await _openNative(cams[main].deviceId);
-      idx = main;
+      s = await _openNative(cams[want].deviceId);
+      idx = want;
     } catch (e) { s = await _openNative(null); }
   }
   _nat = { stream: s.stream, track: s.track, detector: detector, reader: null, cams: cams, idx: idx, stop: false, timer: 0 };
@@ -794,7 +798,17 @@ function _detectLoop(n) {
     .then(next);
 }
 
-/** 렌즈 바꾸기 — 뒷면 렌즈를 차례로. 기본 렌즈로도 안 잡히는 기기용. */
+// 고른 렌즈를 이 휴대폰에 기억한다 — 앱을 껐다 켜도 그 렌즈로 시작 (2026-12-03 사용자: 갤럭시는 처음 렌즈로는
+// 안 되고 렌즈를 바꾸면 된다). deviceId 는 같은 사이트면 대개 그대로지만, 바뀌면 이름(label)으로 찾는다.
+const _LENS_KEY = 'bookdb_scanner_lens';
+function _savedLens() {
+  try { return JSON.parse(localStorage.getItem(_LENS_KEY) || 'null'); } catch (e) { return null; }
+}
+function _saveLens(cam) {
+  try { localStorage.setItem(_LENS_KEY, JSON.stringify({ id: cam.deviceId, label: cam.label || '' })); } catch (e) {}
+}
+
+/** 렌즈 바꾸기 — 뒷면 렌즈를 차례로. 기본 렌즈로도 안 잡히는 기기용. 고른 렌즈는 기억한다. */
 async function switchLens() {
   const n = _nat;
   if (!n || n.cams.length < 2) return;
@@ -803,7 +817,8 @@ async function switchLens() {
   try {
     const s = await _openNative(n.cams[idx].deviceId);
     _nat = Object.assign({}, n, { stream: s.stream, track: s.track, reader: null, idx: idx, stop: false, timer: 0 });
-    toast('렌즈 ' + (idx + 1) + ' / ' + n.cams.length);
+    _saveLens(n.cams[idx]);
+    toast('렌즈 ' + (idx + 1) + ' / ' + n.cams.length + ' — 다음에도 이 렌즈로 시작');
     _startDecoding(_nat);
   } catch (e) { _nat = null; showCameraError(e); }
 }

@@ -116,6 +116,10 @@ body { background:#000; color:#fff; font-family:-apple-system,sans-serif;
   font-size:16px; cursor:pointer; display:flex; align-items:center; justify-content:center;
 }
 
+#cam-info {
+  position:fixed; top:84px; left:0; right:0; z-index:5;
+  text-align:center; font-size:10px; color:rgba(255,255,255,0.55); padding:0 16px; pointer-events:none;
+}
 #lens-btn {
   display:none; background:rgba(255,255,255,0.2); border:none; color:#fff;
   border-radius:17px; height:34px; padding:0 12px; margin-right:8px; font-size:12px; cursor:pointer;
@@ -265,6 +269,7 @@ video { width:100%; height:100vh; height:100dvh; object-fit:cover; display:block
   </div>
 
   <div id="db-status"></div>
+  <div id="cam-info"></div>
 
   <video id="video" playsinline autoplay muted></video>
 
@@ -584,20 +589,42 @@ function addScannedBook(book) {
 let zxingControls = null;
 
 async function loadZXingAndStart() {
-  // 안드로이드(크롬 등): 브라우저 내장 인식기 + 렌즈 고르기. 없거나 실패하면 아래 ZXing (아이폰은 늘 ZXing).
-  const det = await _nativeDetector();
-  if (det) {
-    try { await startNativeScan(det); return; }
-    catch (e) {
+  // 안드로이드: 카메라를 직접 연다(기본 렌즈·연속 초점·줌) → 브라우저 내장 인식기, 없으면 ZXing 에 그 영상을 넘긴다.
+  // 아이폰: 예전 그대로 ZXing 이 카메라까지 연다(잘 되던 경로라 건드리지 않음).
+  if (_isAndroid || 'BarcodeDetector' in window) {
+    try {
+      const det = await _nativeDetector();
+      if (!det) await _loadZXing();
+      await startNativeScan(det);
+      return;
+    } catch (e) {
       _stopNative();
       if (e && e.name === 'NotAllowedError') { showCameraError(e); return; }
+      // 그 밖의 오류(렌즈 정보 없음 등)는 예전 경로로 한 번 더
     }
   }
-  const script = document.createElement('script');
-  script.src = 'https://unpkg.com/@zxing/library@latest/umd/index.min.js';
-  script.onload  = startScan;
-  script.onerror = () => toast('라이브러리 로드 실패 — 네트워크 확인', true);
-  document.head.appendChild(script);
+  _loadZXing().then(startScan, () => toast('라이브러리 로드 실패 — 네트워크 확인', true));
+}
+
+// ZXing 0.23.0 고정 — @latest 는 바뀌면 조용히 깨질 수 있다 (2026-12-03 기준 latest = 0.23.0)
+function _loadZXing() {
+  if (window.ZXing) return Promise.resolve();
+  return new Promise((ok, no) => {
+    const script = document.createElement('script');
+    script.src = 'https://unpkg.com/@zxing/library@0.23.0/umd/index.min.js';
+    script.onload = ok;
+    script.onerror = no;
+    document.head.appendChild(script);
+  });
+}
+
+function _makeZXReader() {
+  const hints = new Map();
+  hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+  hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+    ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.CODE_128,
+  ]);
+  return new ZXing.BrowserMultiFormatReader(hints, { delayBetweenScanAttempts: 150 });
 }
 
 // ── 바코드 체크섬 검증 (오독 걸러내기) ────────────────────────────────────────
@@ -660,8 +687,9 @@ function _onDecoded(raw) {
 // 갤럭시 뒷면엔 렌즈가 여럿(기본·광각·망원)이라 facingMode 만 주면 가까이 초점이 안 맞는 렌즈가 잡히기도 한다
 // (2026-12-03 사용자: "권한은 넘어갔는데 인식을 못해, 초점을 못 맞추는 느낌"). 기본 렌즈('camera2 0')를 고르고
 // 연속 초점·2배 줌을 건다 — 줌을 걸면 책을 초점 거리 밖(15~20cm)에 둬도 바코드가 크게 잡힌다.
-// 아이폰 사파리엔 BarcodeDetector 가 없어 예전 ZXing 그대로 간다(잘 되던 경로라 건드리지 않음).
-let _nat = null;   // { stream, track, detector, cams, idx, stop, timer }
+// 인식은 내장 BarcodeDetector, 없으면(삼성 인터넷 등) 이 영상을 ZXing 에 넘긴다.
+// 아이폰은 이 길을 타지 않는다 — 예전 ZXing 경로(startScan) 그대로(잘 되던 경로라 건드리지 않음).
+let _nat = null;   // { stream, track, detector, reader, cams, idx, stop, timer }
 
 async function _nativeDetector() {
   if (!('BarcodeDetector' in window)) return null;
@@ -697,13 +725,43 @@ async function _openNative(deviceId) {
   return { stream: stream, track: track };
 }
 
+function _haltDecoding(n) {
+  n.stop = true;
+  clearTimeout(n.timer);
+  if (n.reader) { try { n.reader.reset(); } catch (e) {} n.reader = null; }
+  try { n.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+}
+
 function _stopNative() {
   if (!_nat) return;
-  _nat.stop = true;
-  clearTimeout(_nat.timer);
-  try { _nat.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  _haltDecoding(_nat);
   _nat = null;
   document.getElementById('lens-btn').style.display = 'none';
+  document.getElementById('cam-info').textContent = '';
+}
+
+/** 내장 인식기가 있으면 그것으로, 없으면 ZXing 에 이 영상을 넘긴다. */
+function _startDecoding(n) {
+  _camInfo(n);
+  if (n.detector) { _detectLoop(n); return; }
+  n.reader = _makeZXReader();
+  n.reader.decodeFromStream(n.stream, document.getElementById('video'),
+                            (result) => { if (result && _nat === n) _onDecoded(result.getText()); })
+    .catch(() => {});
+}
+
+/** 화면 위쪽 작은 글씨 — 어떤 인식기·렌즈·해상도·초점으로 도는지 (기기별 문제를 볼 때). */
+function _camInfo(n) {
+  let st = {};
+  try { st = n.track.getSettings() || {}; } catch (e) {}
+  const cam = n.cams[n.idx];
+  document.getElementById('cam-info').textContent = [
+    n.detector ? '내장 인식' : 'ZXing',
+    cam ? (cam.label || '렌즈') + ' (' + (n.idx + 1) + '/' + n.cams.length + ')' : '',
+    st.width ? st.width + '×' + st.height : '',
+    st.focusMode ? '초점 ' + st.focusMode : '초점 정보 없음',
+    st.zoom ? '줌 ' + st.zoom : ''
+  ].filter(Boolean).join(' · ');
 }
 
 async function startNativeScan(detector) {
@@ -720,9 +778,9 @@ async function startNativeScan(detector) {
       idx = main;
     } catch (e) { s = await _openNative(null); }
   }
-  _nat = { stream: s.stream, track: s.track, detector: detector, cams: cams, idx: idx, stop: false, timer: 0 };
+  _nat = { stream: s.stream, track: s.track, detector: detector, reader: null, cams: cams, idx: idx, stop: false, timer: 0 };
   document.getElementById('lens-btn').style.display = cams.length > 1 ? 'block' : 'none';
-  _detectLoop(_nat);
+  _startDecoding(_nat);
 }
 
 function _detectLoop(n) {
@@ -741,14 +799,12 @@ async function switchLens() {
   const n = _nat;
   if (!n || n.cams.length < 2) return;
   const idx = (n.idx + 1) % n.cams.length;
-  n.stop = true;
-  clearTimeout(n.timer);
-  try { n.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  _haltDecoding(n);
   try {
     const s = await _openNative(n.cams[idx].deviceId);
-    _nat = Object.assign({}, n, { stream: s.stream, track: s.track, idx: idx, stop: false, timer: 0 });
+    _nat = Object.assign({}, n, { stream: s.stream, track: s.track, reader: null, idx: idx, stop: false, timer: 0 });
     toast('렌즈 ' + (idx + 1) + ' / ' + n.cams.length);
-    _detectLoop(_nat);
+    _startDecoding(_nat);
   } catch (e) { _nat = null; showCameraError(e); }
 }
 
@@ -769,12 +825,7 @@ document.getElementById('video').addEventListener('click', async () => {
 
 function startScan() {
   const video = document.getElementById('video');
-  const hints = new Map();
-  hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-  hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
-    ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.CODE_128,
-  ]);
-  const codeReader = new ZXing.BrowserMultiFormatReader(hints, { delayBetweenScanAttempts: 150 });
+  const codeReader = _makeZXReader();
   // 제약을 단계적으로 완화하며 시도한다 — exact:'environment'가 없는 기기에서
   // 즉시 실패해 버리지 않도록.
   const _constraints = [

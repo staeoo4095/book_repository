@@ -300,7 +300,7 @@ video { width:100%; height:100vh; height:100dvh; object-fit:cover; display:block
   <div class="box">
     <div class="t">카메라를 열 수 없어요</div>
     <div class="m" id="cam-error-msg"></div>
-    <button class="go" id="cam-error-go" style="display:none" onclick="openExternalBrowser()">기본 브라우저에서 열기</button>
+    <button class="go" id="cam-error-go" style="display:none" onclick="cameraErrorGo()">기본 브라우저에서 열기</button>
     <button class="back" onclick="closeScanner()">돌아가기</button>
   </div>
 </div>
@@ -355,23 +355,41 @@ function openExternalBrowser() {
 
 if (_isInApp) document.getElementById('inapp-warn').style.display = 'block';
 
+// 다른 페이지의 틀(iframe) 안에서 열렸는지 — BOOKDB 앱(Apps Script)이 예전처럼 틀 안에서 이 페이지를 열면
+// 안드로이드 크롬·삼성 인터넷은 카메라를 묻지도 않고 거부한다(아이폰 사파리는 됨). 2026-12-03 갤럭시에서 확인.
+const _framed = (function () { try { return window.self !== window.top; } catch (e) { return true; } })();
+
+function cameraErrorGo() {
+  if (_isInApp) { openExternalBrowser(); return; }
+  // 버튼을 누른 순간(사용자 동작)이라 맨 바깥 창을 이 페이지로 바꿀 수 있다. 막히면 새 탭.
+  let w = null;
+  try { w = window.open(window.location.href, '_top'); } catch (e) { w = null; }
+  if (!w) { try { window.open(window.location.href, '_blank'); } catch (e) {} }
+}
+
 function showCameraError(err) {
   const name = (err && err.name) || '';
   let msg;
   if (_isInApp) {
     msg = '카카오톡 등 앱 안의 브라우저는 카메라 사용을 차단합니다. '
         + '기본 브라우저(Safari·Chrome)에서 열면 바로 됩니다.';
+  } else if (_framed && name === 'NotAllowedError') {
+    msg = '앱 화면 안에서 열려서 브라우저가 카메라를 막았습니다.<br><br>'
+        + '아래 버튼을 누르면 스캐너만 따로 열려 카메라를 쓸 수 있어요.';
   } else if (name === 'NotAllowedError') {
     msg = '브라우저가 카메라 권한을 거부했습니다.<br><br>'
         + 'iPhone: 설정 → Safari → 카메라 → 허용<br>'
-        + '또는 주소창 왼쪽 아이콘을 눌러 카메라를 허용해 주세요.';
+        + '갤럭시: 주소창 왼쪽 아이콘 → 권한 → 카메라 허용<br>'
+        + '그래도 안 되면 휴대폰 설정 → 애플리케이션 → Chrome(또는 삼성 인터넷) → 권한 → 카메라 → 허용';
   } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
     msg = '사용할 수 있는 후면 카메라를 찾지 못했습니다.';
   } else {
     msg = '카메라 오류: ' + ((err && err.message) || name || '알 수 없음');
   }
   document.getElementById('cam-error-msg').innerHTML = msg;
-  document.getElementById('cam-error-go').style.display = _isInApp ? 'block' : 'none';
+  const go = document.getElementById('cam-error-go');
+  go.textContent = _isInApp ? '기본 브라우저에서 열기' : '스캐너 따로 열기';
+  go.style.display = (_isInApp || (_framed && name === 'NotAllowedError')) ? 'block' : 'none';
   document.getElementById('cam-error').style.display = 'flex';
 }
 

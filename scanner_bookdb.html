@@ -39,6 +39,21 @@ body { background:#000; color:#fff; font-family:-apple-system,sans-serif;
   background:rgba(255,255,255,0.06); color:#fff; font-size:15px; margin-bottom:28px;
   -webkit-appearance:none;
 }
+/* 한 세트를 몰아 담을 때 — 단계·쪽수 일괄값 (사전에서 못 찾은 책에만 서버가 쓴다) */
+#set-opts { margin:-12px 0 26px; border:1px solid rgba(255,255,255,0.18); border-radius:10px; padding:10px 14px; }
+#set-opts summary { cursor:pointer; font-size:13px; color:rgba(255,255,255,0.75); list-style:none; }
+#set-opts summary::-webkit-details-marker { display:none; }
+#set-opts summary::before { content:'▸ '; color:#5DCAA5; }
+#set-opts[open] summary::before { content:'▾ '; }
+#set-opts .set-row { display:flex; gap:10px; margin-top:12px; }
+#set-opts .set-row label { flex:1; font-size:12px; color:#5DCAA5; font-weight:600; }
+#set-opts select, #set-opts input {
+  display:block; width:100%; margin-top:6px; padding:11px 12px; border-radius:10px;
+  border:1px solid rgba(255,255,255,0.25); background:rgba(255,255,255,0.06); color:#fff; font-size:15px;
+  -webkit-appearance:none;
+}
+#set-opts select option { color:#000; }
+#set-opts .set-note { font-size:12px; color:rgba(255,255,255,0.55); line-height:1.6; margin-top:10px; }
 #start-scan-btn {
   width:100%; padding:15px; border:none; border-radius:12px; background:#0F6E56;
   color:#fff; font-size:16px; font-weight:700; cursor:pointer;
@@ -213,6 +228,19 @@ video { width:100%; height:100vh; height:100dvh; object-fit:cover; display:block
 
   <div class="section-label">읽은 날짜</div>
   <input type="date" id="reader-date">
+
+  <details id="set-opts">
+    <summary>한 세트를 몰아 담을 때 (선택) — 단계·쪽수 한 번에</summary>
+    <div class="set-row">
+      <label>단계<select id="set-stage"></select></label>
+      <label>쪽수<input id="set-pages" inputmode="numeric" placeholder="자동"></label>
+    </div>
+    <div class="set-note">
+      단계를 어디서도 못 찾은 책에만 들어갑니다 — 이미 아는 책은 원래 값을 씁니다.
+      영어 단계(J)는 외서에만, 한글 단계(JK)는 국내서에만 붙습니다.<br>
+      예) First Little Readers Level A 박스 → 단계 J1 · 8쪽 / Level B~F → J2 / G~H → J3
+    </div>
+  </details>
 
   <button id="start-scan-btn" onclick="startScanSession()" disabled>스캔 시작</button>
 </div>
@@ -447,12 +475,27 @@ updateStartBtn();
 loadConfig();   // 앱에서 독자를 지정해 온 경우 버튼이 잠긴 채 남는 것을 막는다
 
 let _sessionDate = '';
+let _setStage = '';   // 세트 일괄 단계 — 매 세션 '자동'으로 시작한다(지난 박스 값이 남지 않게)
+let _setPages = '';
+
+(function fillSetStage() {
+  const sel = document.getElementById('set-stage');
+  const opts = [['', '자동']];
+  for (let i = 0; i <= 10; i++) opts.push(['J' + i, 'J' + i + ' (영어)']);
+  for (let i = 1; i <= 10; i++) opts.push(['JK' + i, 'JK' + i + ' (한글)']);
+  sel.innerHTML = opts.map(function (o) { return '<option value="' + o[0] + '">' + o[1] + '</option>'; }).join('');
+})();
 
 function startScanSession() {
   if (_selectedReaders.size === 0) return;
   _sessionDate = document.getElementById('reader-date').value;
+  _setStage = document.getElementById('set-stage').value;
+  const pg = (document.getElementById('set-pages').value.match(/\d{1,5}/) || [''])[0];
+  _setPages = pg && Number(pg) > 0 ? pg : '';
+  const setLabel = (_setStage || _setPages)
+    ? ' · 세트 ' + [_setStage, _setPages ? _setPages + '쪽' : ''].filter(Boolean).join('·') : '';
   document.getElementById('readers-label').textContent =
-    [..._selectedReaders].join(', ') + ' · ' + _sessionDate;
+    [..._selectedReaders].join(', ') + ' · ' + _sessionDate + setLabel;
   document.getElementById('reader-screen').style.display = 'none';
   document.getElementById('scan-screen').style.display = 'flex';
 
@@ -766,9 +809,11 @@ async function finishSession() {
         '독자': [..._selectedReaders].join(','),
         '읽은날짜': _sessionDate,
         '출처': '스캔',
+        '기본단계': _setStage,
+        '기본쪽수': _setPages,
         books: books
       });
-      if (res && res.ok) { showDone(res.added || books.length, res.stageFilled || 0); return; }
+      if (res && res.ok) { showDone(res.added || books.length, (res.stageFilled || 0) + (res.setFilled || 0)); return; }
       toast('등록 실패: ' + ((res && res.error) || '알 수 없는 오류'), true);
     } catch (e) {
       toast('등록 실패: ' + e.message, true);
@@ -785,7 +830,9 @@ async function finishSession() {
     books: _scannedBooks,
     readers: [..._selectedReaders],
     writer: _selectedWriter,
-    date: _sessionDate
+    date: _sessionDate,
+    setStage: _setStage,
+    setPages: _setPages
   };
   if (window.opener && !window.opener.closed) {
     window.opener.postMessage(payload, '*');
@@ -842,6 +889,10 @@ function backToStart() {
   document.getElementById('done-screen').style.display = 'none';
   document.getElementById('scan-screen').style.display = 'none';
   document.getElementById('reader-screen').style.display = 'flex';
+  // 세트 일괄값은 박스마다 다르다 — 처음 화면으로 돌아오면 '자동'으로 되돌려 지난 값이 새 박스에 붙지 않게 한다
+  document.getElementById('set-stage').value = '';
+  document.getElementById('set-pages').value = '';
+  document.getElementById('set-opts').open = false;
 }
 
 function closeScanner() {

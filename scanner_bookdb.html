@@ -236,9 +236,10 @@ video { width:100%; height:100vh; height:100dvh; object-fit:cover; display:block
       <label>쪽수<input id="set-pages" inputmode="numeric" placeholder="자동"></label>
     </div>
     <div class="set-note">
-      단계를 어디서도 못 찾은 책에만 들어갑니다 — 이미 아는 책은 원래 값을 씁니다.
-      영어 단계(J)는 외서에만, 한글 단계(JK)는 국내서에만 붙습니다.<br>
-      예) First Little Readers Level A 박스 → 단계 J1 · 8쪽 / Level B~F → J2 / G~H → J3
+      처음 보는 책에만 들어갑니다 — 이미 아는 책은 원래 값을 씁니다.<br>
+      외서 박스는 단계 없이 쪽수만: 외서에만 붙습니다 (예: First Little Readers Level D 박스 → 8쪽).<br>
+      국내서 박스는 단계 JK 와 쪽수: 국내서에만 붙습니다.<br>
+      First Little Readers Level A~C 는 목록에 있어 안 열어도 됩니다.
     </div>
   </details>
 
@@ -480,8 +481,8 @@ let _setPages = '';
 
 (function fillSetStage() {
   const sel = document.getElementById('set-stage');
-  const opts = [['', '자동']];
-  for (let i = 0; i <= 10; i++) opts.push(['J' + i, 'J' + i + ' (영어)']);
+  // 외서는 단계(J)를 쓰지 않는다 (2026-12-02) — 한글 단계 JK 만 고른다
+  const opts = [['', '자동 / 외서']];
   for (let i = 1; i <= 10; i++) opts.push(['JK' + i, 'JK' + i + ' (한글)']);
   sel.innerHTML = opts.map(function (o) { return '<option value="' + o[0] + '">' + o[1] + '</option>'; }).join('');
 })();

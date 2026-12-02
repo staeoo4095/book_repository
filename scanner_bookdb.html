@@ -116,6 +116,11 @@ body { background:#000; color:#fff; font-family:-apple-system,sans-serif;
   font-size:16px; cursor:pointer; display:flex; align-items:center; justify-content:center;
 }
 
+#lens-btn {
+  display:none; background:rgba(255,255,255,0.2); border:none; color:#fff;
+  border-radius:17px; height:34px; padding:0 12px; margin-right:8px; font-size:12px; cursor:pointer;
+}
+
 video { width:100%; height:100vh; height:100dvh; object-fit:cover; display:block; }
 
 
@@ -253,7 +258,10 @@ video { width:100%; height:100vh; height:100dvh; object-fit:cover; display:block
       <div class="title">ISBN 바코드 스캔</div>
       <div class="readers-label" id="readers-label"></div>
     </div>
-    <button id="close-btn" onclick="closeScanner()">✕</button>
+    <div style="display:flex;align-items:center">
+      <button id="lens-btn" onclick="switchLens()">렌즈 바꾸기</button>
+      <button id="close-btn" onclick="closeScanner()">✕</button>
+    </div>
   </div>
 
   <div id="db-status"></div>
@@ -575,7 +583,16 @@ function addScannedBook(book) {
 // ── 카메라 스캔 ────────────────────────────────────────────────────────────
 let zxingControls = null;
 
-function loadZXingAndStart() {
+async function loadZXingAndStart() {
+  // 안드로이드(크롬 등): 브라우저 내장 인식기 + 렌즈 고르기. 없거나 실패하면 아래 ZXing (아이폰은 늘 ZXing).
+  const det = await _nativeDetector();
+  if (det) {
+    try { await startNativeScan(det); return; }
+    catch (e) {
+      _stopNative();
+      if (e && e.name === 'NotAllowedError') { showCameraError(e); return; }
+    }
+  }
   const script = document.createElement('script');
   script.src = 'https://unpkg.com/@zxing/library@latest/umd/index.min.js';
   script.onload  = startScan;
@@ -618,6 +635,138 @@ let _pendingISBNs = new Set(); // 조회(로컬DB/알라딘) 진행 중인 ISBN 
                                 // 다른 책 스캔은 안 막는다(예전엔 조회 끝날 때까지 전체가 잠겨서
                                 // 로컬DB에 없는 책 한 권마다 최대 5.8초씩 다음 책을 못 찍었음).
 
+/** 읽힌 값 하나 — ZXing·내장 인식기 둘 다 여기로. */
+function _onDecoded(raw) {
+  const val = String(raw || '').replace(/-/g, '');
+  if (val.length !== 13 && val.length !== 10) return;
+  if (!isValidBarcode(val)) return; // 체크섬 불일치 → 오독으로 판단, 무시
+
+  // 같은 값이 연속으로 2번 읽혀야 확정 (흔들림 등으로 인한 순간 오독 방지)
+  if (val === _candidateVal) {
+    _candidateCount++;
+  } else {
+    _candidateVal   = val;
+    _candidateCount = 1;
+  }
+  if (_candidateCount < 2) return;
+
+  if (val === _lastDecoded) return; // 같은 책이 카메라에 계속 잡혀있는 동안 재처리 방지
+  if (_scannedISBNs.has(val) || _pendingISBNs.has(val)) return; // 이미 담겼거나 조회 중
+  _lastDecoded = val;
+  handleScannedISBN(val);
+}
+
+// ── 안드로이드: 브라우저 내장 바코드 인식(BarcodeDetector) + 렌즈 고르기 ──────────────
+// 갤럭시 뒷면엔 렌즈가 여럿(기본·광각·망원)이라 facingMode 만 주면 가까이 초점이 안 맞는 렌즈가 잡히기도 한다
+// (2026-12-03 사용자: "권한은 넘어갔는데 인식을 못해, 초점을 못 맞추는 느낌"). 기본 렌즈('camera2 0')를 고르고
+// 연속 초점·2배 줌을 건다 — 줌을 걸면 책을 초점 거리 밖(15~20cm)에 둬도 바코드가 크게 잡힌다.
+// 아이폰 사파리엔 BarcodeDetector 가 없어 예전 ZXing 그대로 간다(잘 되던 경로라 건드리지 않음).
+let _nat = null;   // { stream, track, detector, cams, idx, stop, timer }
+
+async function _nativeDetector() {
+  if (!('BarcodeDetector' in window)) return null;
+  try {
+    const have = await BarcodeDetector.getSupportedFormats();
+    const fm = ['ean_13', 'ean_8', 'code_128'].filter(f => have.includes(f));
+    return fm.includes('ean_13') ? new BarcodeDetector({ formats: fm }) : null;
+  } catch (e) { return null; }
+}
+
+function _backCams(devs) {
+  const vids = devs.filter(d => d.kind === 'videoinput');
+  const back = vids.filter(d => /back|rear|environment|후면/i.test(d.label));
+  return back.length ? back : vids;
+}
+
+async function _openNative(deviceId) {
+  const video = document.getElementById('video');
+  const size = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+  const v = deviceId ? Object.assign({ deviceId: { exact: deviceId } }, size)
+                     : Object.assign({ facingMode: { ideal: 'environment' } }, size);
+  const stream = await navigator.mediaDevices.getUserMedia({ video: v });
+  video.srcObject = stream;
+  try { await video.play(); } catch (e) {}
+  const track = stream.getVideoTracks()[0];
+  try {
+    const cap = track.getCapabilities ? track.getCapabilities() : {};
+    const adv = {};
+    if (cap.focusMode && cap.focusMode.indexOf('continuous') >= 0) adv.focusMode = 'continuous';
+    if (cap.zoom && cap.zoom.max >= 1.5) adv.zoom = Math.min(2, cap.zoom.max);
+    if (Object.keys(adv).length) await track.applyConstraints({ advanced: [adv] });
+  } catch (e) {}
+  return { stream: stream, track: track };
+}
+
+function _stopNative() {
+  if (!_nat) return;
+  _nat.stop = true;
+  clearTimeout(_nat.timer);
+  try { _nat.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  _nat = null;
+  document.getElementById('lens-btn').style.display = 'none';
+}
+
+async function startNativeScan(detector) {
+  let s = await _openNative(null);                 // 여기서 권한을 받는다 (거부면 NotAllowedError)
+  let cams = [];
+  try { cams = _backCams(await navigator.mediaDevices.enumerateDevices()); } catch (e) {}
+  const cur = (s.track.getSettings && s.track.getSettings().deviceId) || '';
+  let idx = Math.max(0, cams.findIndex(d => d.deviceId === cur));
+  const main = cams.findIndex(d => /camera2 0\b/.test(d.label));   // 삼성·대부분 안드로이드의 기본 렌즈
+  if (main >= 0 && main !== idx) {
+    try {
+      s.stream.getTracks().forEach(t => t.stop());
+      s = await _openNative(cams[main].deviceId);
+      idx = main;
+    } catch (e) { s = await _openNative(null); }
+  }
+  _nat = { stream: s.stream, track: s.track, detector: detector, cams: cams, idx: idx, stop: false, timer: 0 };
+  document.getElementById('lens-btn').style.display = cams.length > 1 ? 'block' : 'none';
+  _detectLoop(_nat);
+}
+
+function _detectLoop(n) {
+  if (!n || n.stop || _nat !== n) return;
+  const video = document.getElementById('video');
+  const next = () => { if (_nat === n && !n.stop) n.timer = setTimeout(() => _detectLoop(n), 120); };
+  if (video.readyState < 2) { next(); return; }
+  n.detector.detect(video)
+    .then(codes => { codes.forEach(c => _onDecoded(c.rawValue)); })
+    .catch(() => {})
+    .then(next);
+}
+
+/** 렌즈 바꾸기 — 뒷면 렌즈를 차례로. 기본 렌즈로도 안 잡히는 기기용. */
+async function switchLens() {
+  const n = _nat;
+  if (!n || n.cams.length < 2) return;
+  const idx = (n.idx + 1) % n.cams.length;
+  n.stop = true;
+  clearTimeout(n.timer);
+  try { n.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  try {
+    const s = await _openNative(n.cams[idx].deviceId);
+    _nat = Object.assign({}, n, { stream: s.stream, track: s.track, idx: idx, stop: false, timer: 0 });
+    toast('렌즈 ' + (idx + 1) + ' / ' + n.cams.length);
+    _detectLoop(_nat);
+  } catch (e) { _nat = null; showCameraError(e); }
+}
+
+// 화면을 누르면 초점을 다시 잡는다 (지원하는 기기만)
+document.getElementById('video').addEventListener('click', async () => {
+  const n = _nat;
+  if (!n) return;
+  try {
+    const cap = n.track.getCapabilities ? n.track.getCapabilities() : {};
+    if (!cap.focusMode || cap.focusMode.indexOf('single-shot') < 0) return;
+    await n.track.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
+    setTimeout(() => {
+      if (_nat === n && cap.focusMode.indexOf('continuous') >= 0)
+        n.track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+    }, 1500);
+  } catch (e) {}
+});
+
 function startScan() {
   const video = document.getElementById('video');
   const hints = new Map();
@@ -633,26 +782,7 @@ function startScan() {
     { video: { facingMode: 'environment' } },
     { video: true }
   ];
-  const _onResult = (result) => {
-      if (!result) return;
-      const val = result.getText().replace(/-/g, '');
-      if (val.length !== 13 && val.length !== 10) return;
-      if (!isValidBarcode(val)) return; // 체크섬 불일치 → 오독으로 판단, 무시
-
-      // 같은 값이 연속으로 2번 읽혀야 확정 (흔들림 등으로 인한 순간 오독 방지)
-      if (val === _candidateVal) {
-        _candidateCount++;
-      } else {
-        _candidateVal   = val;
-        _candidateCount = 1;
-      }
-      if (_candidateCount < 2) return;
-
-      if (val === _lastDecoded) return; // 같은 책이 카메라에 계속 잡혀있는 동안 재처리 방지
-      if (_scannedISBNs.has(val) || _pendingISBNs.has(val)) return; // 이미 담겼거나 조회 중
-      _lastDecoded = val;
-      handleScannedISBN(val);
-  };
+  const _onResult = (result) => { if (result) _onDecoded(result.getText()); };
 
   let _ci = 0;
   (function tryNext() {
@@ -905,6 +1035,7 @@ function resetForMore() {
 
 function backToStart() {
   if (zxingControls) { try { zxingControls.stop(); } catch (e) {} zxingControls = null; }
+  _stopNative();
   document.getElementById('done-screen').style.display = 'none';
   document.getElementById('scan-screen').style.display = 'none';
   document.getElementById('reader-screen').style.display = 'flex';
@@ -919,6 +1050,7 @@ function closeScanner() {
   if (_scannedBooks.length > 0) {
     if (!confirm(_scannedBooks.length + '권이 아직 등록 안 됐어요. 그냥 나가시겠어요?')) return;
   }
+  _stopNative();   // '아니오'면 카메라를 그대로 둔다
   if (API) { backToStart(); return; }   // 독립 모드 — 외부로 나가지 않는다
   if (callback) { window.location.href = decodeURIComponent(callback); }
   else if (window.opener) { window.close(); }
